@@ -45,6 +45,23 @@ def test_execute_tool_handles_invalid_json_and_unknown_name() -> None:
     assert res3["simulated"] is True
     assert res3["last_error"] == "ERR_3DS_TIMEOUT"
 
+    invalid_region, region_error = execute_tool(
+        "check_payment_gateway_status", '{"region": "XYZ"}'
+    )
+    assert region_error is True
+    assert "Unsupported region 'XYZ'" in invalid_region["error"]
+    assert "GLOBAL" in invalid_region["error"]
+
+    default_region, default_error = execute_tool("check_payment_gateway_status", "{}")
+    assert default_error is False
+    assert default_region["region"] == "IN"
+
+    lowercase_region, lowercase_error = execute_tool(
+        "check_payment_gateway_status", '{"region": "us"}'
+    )
+    assert lowercase_error is False
+    assert lowercase_region["region"] == "US"
+
 
 def test_structured_tool_call_roundtrip() -> None:
     calls = []

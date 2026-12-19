@@ -121,8 +121,13 @@ def lookup_order_status(invoice_id: str) -> dict[str, Any]:
 
 
 def check_payment_gateway_status(region: str = "IN") -> dict[str, Any]:
-    key = (region or "GLOBAL").strip().upper()
-    record = _SIMULATED_GATEWAY_STATUS.get(key, _SIMULATED_GATEWAY_STATUS["GLOBAL"])
+    key = region.strip().upper()
+    record = _SIMULATED_GATEWAY_STATUS.get(key)
+    if not record:
+        return {
+            "simulated": True,
+            "error": f"Unsupported region '{region}'. Allowed regions: IN, US, GLOBAL.",
+        }
     return {"simulated": True, **record}
 
 
@@ -166,6 +171,7 @@ def execute_tool(name: str, raw_arguments: str | dict[str, Any]) -> tuple[dict[s
         region = args.get("region", "IN")
         if not isinstance(region, str):
             return ({"error": "Parameter 'region' must be a string."}, True)
-        return (check_payment_gateway_status(region), False)
+        result = check_payment_gateway_status(region)
+        return (result, "error" in result)
 
     return ({"error": f"Tool '{name}' is not wired."}, True)

@@ -1,3 +1,4 @@
+
 """Memory-aware support agent loop: recall -> LLM (+tools) -> retain.
 
 Uses ONLY the validated customer's isolated Hindsight bank for cross-session
@@ -21,10 +22,19 @@ from app.services.hindsight_service import (
 from app.services.llm_service import GroqLLMService
 from app.services.pii_redactor import is_low_signal_message, redact_sensitive_text
 
-_FAILED_FIX_KEYWORDS = ("failed", "did not resolve", "didn't resolve", "did not work", "didn't work", "no effect")
+_FAILED_FIX_KEYWORDS = (
+    "failed",
+    "did not resolve",
+    "didn't resolve",
+    "did not work",
+    "didn't work",
+    "no effect",
+)
 
 
-def _detect_failed_fix_memories(recalled: list[dict[str, Any]]) -> list[str]:
+def _detect_failed_fix_memories(
+    recalled: list[dict[str, Any]],
+) -> list[str]:
     flagged: list[str] = []
     for item in recalled:
         text = (item.get("text") or "").lower()
@@ -45,6 +55,7 @@ def _build_system_prompt(
         "Be accurate, concise, and empathetic. Use available diagnostic tools "
         "when an invoice ID, batch ID, or payment gateway region is mentioned."
     )
+
     if memory_mode != "on":
         return (
             f"{base}\n\n"
@@ -90,8 +101,10 @@ def _format_retain_note(
         f"[Ticket #{ticket['id']} | Interaction #{ticket['interaction_number']} | Category: {ticket['category']}]",
         f"Customer update: {redacted_customer_msg}",
     ]
+
     if outcome_hint:
         parts.append(f"Outcome: {outcome_hint.strip()}")
+
     return "\n".join(parts)
 
 
@@ -107,34 +120,55 @@ async def run_chat_turn(
     llm_service: GroqLLMService | None = None,
 ) -> dict[str, Any]:
     """Execute one full chat turn and persist messages + memory activity logs."""
-    ticket_row = conn.execute("SELECT * FROM tickets WHERE id = ?", (ticket_id,)).fetchone()
+
+    ticket_row = conn.execute(
+        "SELECT * FROM tickets WHERE id = ?", (ticket_id,)
+    ).fetchone()
+
     if not ticket_row:
         raise LookupError(f"Ticket {ticket_id} not found.")
+
     ticket = dict(ticket_row)
 
     cust_row = conn.execute(
         "SELECT * FROM customers WHERE id = ?", (ticket["customer_id"],)
     ).fetchone()
+
     if not cust_row:
         raise LookupError(f"Customer '{ticket['customer_id']}' not found.")
+
     customer = dict(cust_row)
     bank_id = customer["hindsight_bank_id"]
 
     # Scrub sensitive data before saving/retaining.
-    redacted_user_msg, was_redacted, redacted_categories = redact_sensitive_text(user_message)
+    redacted_user_msg, was_redacted, redacted_categories = redact_sensitive_text(
+        user_message
+    )
+
     redacted_outcome_hint: str | None = None
     if outcome_hint:
         redacted_outcome_hint, _, _ = redact_sensitive_text(outcome_hint)
+
     now = utc_now_iso()
 
-    # Load prior messages ONLY from this ticket (cross-ticket memory comes from Hindsight).
+    # Load prior messages ONLY from this ticket.
+    # Cross-ticket memory comes exclusively from Hindsight.
     prior_rows = conn.execute(
-        "SELECT role, content FROM messages WHERE ticket_id = ? ORDER BY id ASC LIMIT 20",
+        """
+        SELECT role, content
+        FROM messages
+        WHERE ticket_id = ?
+        ORDER BY id ASC
+        LIMIT 20
+        """,
         (ticket_id,),
     ).fetchall()
 
-    # Persist the customer's message (store redacted form if sensitive info was present).
-    stored_customer_text = redacted_user_msg if was_redacted else user_message.strip()
+    # Persist the customer's message.
+    stored_customer_text = (
+        redacted_user_msg if was_redacted else user_message.strip()
+    )
+
     cust_msg_cur = conn.execute(
         """
         INSERT INTO messages (
@@ -142,8 +176,15 @@ async def run_chat_turn(
         )
         VALUES (?, 'customer', ?, ?, ?, ?)
         """,
-        (ticket_id, stored_customer_text, memory_mode, 1 if was_redacted else 0, now),
+        (
+            ticket_id,
+            stored_customer_text,
+            memory_mode,
+            1 if was_redacted else 0,
+            now,
+        ),
     )
+
     customer_message_id = int(cust_msg_cur.lastrowid)
 
     activity_events: list[dict[str, Any]] = []
@@ -154,16 +195,21 @@ async def run_chat_turn(
     llm = llm_service or GroqLLMService()
 
     try:
-        # Step 1: RECALL (only when memory mode is ON)
+        # Step 1: INITIALIZE BANK, THEN RECALL.
+        # This prevents a 404 when a customer uses memory for the first time.
         if memory_mode == "on":
             try:
+                await hs.create_bank(bank_id=bank_id)
+
                 recall_res = await hs.recall(
                     bank_id=bank_id,
                     query=redacted_user_msg,
                     budget=settings.hindsight_recall_budget,
                     max_tokens=1024,
                 )
+
                 recalled = recall_res["results"]
+
                 activity_events.append(
                     log_memory_activity(
                         conn,
@@ -177,6 +223,7 @@ async def run_chat_turn(
                         payload_preview=redacted_user_msg,
                     )
                 )
+
             except HindsightUnavailableError as exc:
                 activity_events.append(
                     log_memory_activity(
@@ -191,28 +238,41 @@ async def run_chat_turn(
                         error_message=str(exc),
                     )
                 )
+
                 conn.commit()
-                # Never fake memory: surface clear 503 error to caller.
                 raise
 
-        # Step 2: Build prompt & call Groq LLM
+        # Step 2: Build prompt and call Groq LLM.
         system_prompt = _build_system_prompt(
             customer=customer,
             ticket=ticket,
             memory_mode=memory_mode,
             recalled=recalled,
         )
-        llm_messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
+
+        llm_messages: list[dict[str, Any]] = [
+            {"role": "system", "content": system_prompt}
+        ]
+
         for row in prior_rows:
             role = "user" if row["role"] == "customer" else "assistant"
-            llm_messages.append({"role": role, "content": row["content"]})
-        llm_messages.append({"role": "user", "content": stored_customer_text})
+            llm_messages.append(
+                {"role": role, "content": row["content"]}
+            )
 
-        llm_result = await llm.generate_reply(llm_messages, use_tools=True)
+        llm_messages.append(
+            {"role": "user", "content": stored_customer_text}
+        )
 
-        # Step 3: RETAIN concise note (only if memory ON, high-signal, and requested)
+        llm_result = await llm.generate_reply(
+            llm_messages,
+            use_tools=True,
+        )
+
+        # Step 3: RETAIN concise note.
         retained_flag = False
         retain_status = "skipped"
+
         if memory_mode == "on" and retain_turn:
             if is_low_signal_message(redacted_user_msg) and not outcome_hint:
                 activity_events.append(
@@ -227,26 +287,36 @@ async def run_chat_turn(
                         payload_preview="Low-signal turn skipped to save memory credits.",
                     )
                 )
+
             else:
                 note = _format_retain_note(
                     ticket=ticket,
                     redacted_customer_msg=redacted_user_msg,
                     outcome_hint=redacted_outcome_hint,
                 )
+
                 try:
                     retain_res = await hs.retain(
                         bank_id=bank_id,
                         content=note,
                         context=f"support ticket #{ticket_id} ({ticket['category']})",
-                        tags=["support", f"category:{ticket['category']}", f"ticket:{ticket_id}"],
+                        tags=[
+                            "support",
+                            f"category:{ticket['category']}",
+                            f"ticket:{ticket_id}",
+                        ],
                         metadata={
                             "ticket_id": str(ticket_id),
-                            "interaction_number": str(ticket["interaction_number"]),
+                            "interaction_number": str(
+                                ticket["interaction_number"]
+                            ),
                             "category": str(ticket["category"]),
                         },
                     )
+
                     retained_flag = retain_res["success"]
                     retain_status = "ok" if retained_flag else "error"
+
                     activity_events.append(
                         log_memory_activity(
                             conn,
@@ -260,8 +330,10 @@ async def run_chat_turn(
                             payload_preview=note,
                         )
                     )
+
                 except HindsightUnavailableError as exc:
                     retain_status = "error"
+
                     activity_events.append(
                         log_memory_activity(
                             conn,
@@ -276,13 +348,15 @@ async def run_chat_turn(
                         )
                     )
 
-        # Persist agent reply + full memory trace
+        # Persist agent reply and full memory trace.
         reply_time = utc_now_iso()
+
         agent_cur = conn.execute(
             """
             INSERT INTO messages (
                 ticket_id, role, content, memory_mode, model_used,
-                recalled_json, retained_flag, redacted_flag, tool_calls_json, created_at
+                recalled_json, retained_flag, redacted_flag,
+                tool_calls_json, created_at
             )
             VALUES (?, 'agent', ?, ?, ?, ?, ?, ?, ?, ?)
             """,
@@ -298,9 +372,17 @@ async def run_chat_turn(
                 reply_time,
             ),
         )
-        conn.execute("UPDATE tickets SET updated_at = ? WHERE id = ?", (reply_time, ticket_id))
 
-        failed_fix_warnings = _detect_failed_fix_memories(recalled) if memory_mode == "on" else []
+        conn.execute(
+            "UPDATE tickets SET updated_at = ? WHERE id = ?",
+            (reply_time, ticket_id),
+        )
+
+        failed_fix_warnings = (
+            _detect_failed_fix_memories(recalled)
+            if memory_mode == "on"
+            else []
+        )
 
         return {
             "customer_message": {
@@ -336,6 +418,7 @@ async def run_chat_turn(
             "llm_error": llm_result.error,
             "activity_events": activity_events,
         }
+
     finally:
         if owns_hs:
             await hs.close()

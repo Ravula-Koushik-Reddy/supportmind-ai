@@ -215,7 +215,7 @@ export default function ChatWindow({
               onResolveTicket(
                 "resolved",
                 "worked",
-                `Resolution worked for "${ticket.subject}". Customer confirmed issue fixed.`
+                `Operator marked the resolution as successful for "${ticket.subject}". Customer confirmation not independently recorded.`
               );
               setShowOutcomeBar(false);
             }}
@@ -229,7 +229,7 @@ export default function ChatWindow({
               onResolveTicket(
                 "open",
                 "failed",
-                `Suggested troubleshooting failed for "${ticket.subject}". Avoid repeating.`
+                `Operator marked the suggested troubleshooting as failed for "${ticket.subject}".`
               );
               setShowOutcomeBar(false);
             }}

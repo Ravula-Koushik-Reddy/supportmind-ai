@@ -1,3 +1,4 @@
+
 """Async wrapper around the verified hindsight-client 1.3.3 SDK.
 
 Never invents fallback memories: if Hindsight is unavailable, raises
@@ -38,6 +39,7 @@ def log_memory_activity(
     now = utc_now_iso()
     preview = (payload_preview or "")[:240] or None
     err = (error_message or "")[:240] or None
+
     cur = conn.execute(
         """
         INSERT INTO memory_activity_logs (
@@ -59,6 +61,7 @@ def log_memory_activity(
             now,
         ),
     )
+
     return {
         "id": cur.lastrowid,
         "customer_id": customer_id,
@@ -93,28 +96,57 @@ class HindsightService:
         client: Any | None = None,
     ) -> None:
         self.base_url = (base_url or settings.hindsight_base_url).strip()
-        self.api_key = (api_key if api_key is not None else settings.hindsight_api_key).strip()
+        self.api_key = (
+            api_key if api_key is not None else settings.hindsight_api_key
+        ).strip()
         self.timeout = timeout
         self._client = client
 
     def _get_client(self) -> Any:
         if self._client is not None:
             return self._client
+
         if not self.api_key or "your_" in self.api_key:
             raise HindsightUnavailableError(
                 "HINDSIGHT_API_KEY is missing or still a placeholder in backend/.env."
             )
+
         self._client = Hindsight(
             base_url=self.base_url,
             api_key=self.api_key,
             timeout=self.timeout,
         )
+
         return self._client
 
     async def close(self) -> None:
         if self._client is not None and hasattr(self._client, "aclose"):
             await self._client.aclose()
             self._client = None
+
+    async def create_bank(self, *, bank_id: str) -> dict[str, Any]:
+        """Create or initialize a customer's isolated Hindsight memory bank."""
+        try:
+            client = self._get_client()
+
+            await client.acreate_bank(
+                bank_id=bank_id,
+                name=f"SupportMind Customer {bank_id}",
+            )
+
+            return {
+                "success": True,
+                "bank_id": bank_id,
+            }
+
+        except HindsightUnavailableError:
+            raise
+
+        except Exception as exc:
+            raise HindsightUnavailableError(
+                f"Hindsight bank initialization failed: "
+                f"{type(exc).__name__}: {exc}"
+            ) from exc
 
     async def retain(
         self,
@@ -128,8 +160,10 @@ class HindsightService:
         document_id: str | None = None,
     ) -> dict[str, Any]:
         t0 = time.perf_counter()
+
         try:
             client = self._get_client()
+
             resp = await client.aretain(
                 bank_id=bank_id,
                 content=content,
@@ -139,15 +173,19 @@ class HindsightService:
                 metadata=metadata,
                 document_id=document_id,
             )
+
             latency_ms = int((time.perf_counter() - t0) * 1000)
+
             return {
                 "success": bool(resp.success),
                 "bank_id": bank_id,
                 "items_count": int(resp.items_count or 0),
                 "latency_ms": latency_ms,
             }
+
         except HindsightUnavailableError:
             raise
+
         except Exception as exc:
             raise HindsightUnavailableError(
                 f"Hindsight retain failed: {type(exc).__name__}: {exc}"
@@ -165,8 +203,10 @@ class HindsightService:
     ) -> dict[str, Any]:
         t0 = time.perf_counter()
         effective_budget = budget or settings.hindsight_recall_budget or "low"
+
         try:
             client = self._get_client()
+
             resp = await client.arecall(
                 bank_id=bank_id,
                 query=query,
@@ -175,7 +215,9 @@ class HindsightService:
                 tags=tags,
                 tags_match=tags_match,
             )
+
             latency_ms = int((time.perf_counter() - t0) * 1000)
+
             results = [
                 {
                     "id": str(item.id),
@@ -191,9 +233,15 @@ class HindsightService:
                 }
                 for item in (resp.results or [])
             ]
-            return {"results": results, "latency_ms": latency_ms}
+
+            return {
+                "results": results,
+                "latency_ms": latency_ms,
+            }
+
         except HindsightUnavailableError:
             raise
+
         except Exception as exc:
             raise HindsightUnavailableError(
                 f"Hindsight recall failed: {type(exc).__name__}: {exc}"
@@ -208,22 +256,28 @@ class HindsightService:
         max_tokens: int = 600,
     ) -> dict[str, Any]:
         t0 = time.perf_counter()
+
         try:
             client = self._get_client()
+
             resp = await client.areflect(
                 bank_id=bank_id,
                 query=query,
                 budget=budget,
                 max_tokens=max_tokens,
             )
+
             latency_ms = int((time.perf_counter() - t0) * 1000)
+
             return {
                 "text": resp.text,
                 "abstained": bool(getattr(resp, "abstained", False)),
                 "latency_ms": latency_ms,
             }
+
         except HindsightUnavailableError:
             raise
+
         except Exception as exc:
             raise HindsightUnavailableError(
                 f"Hindsight reflect failed: {type(exc).__name__}: {exc}"
@@ -237,15 +291,19 @@ class HindsightService:
         offset: int = 0,
     ) -> dict[str, Any]:
         t0 = time.perf_counter()
+
         try:
             client = self._get_client()
+
             resp = await client.alist_memories(
                 bank_id=bank_id,
                 limit=limit,
                 offset=offset,
             )
+
             latency_ms = int((time.perf_counter() - t0) * 1000)
-            # Note: MemoryUnitListItem uses fact_type and var_date (verified on 1.3.3).
+
+            # MemoryUnitListItem uses fact_type and var_date.
             items = [
                 {
                     "id": str(mem.id),
@@ -262,13 +320,16 @@ class HindsightService:
                 }
                 for mem in (resp.items or [])
             ]
+
             return {
                 "total": int(resp.total or 0),
                 "items": items,
                 "latency_ms": latency_ms,
             }
+
         except HindsightUnavailableError:
             raise
+
         except Exception as exc:
             raise HindsightUnavailableError(
                 f"Hindsight list_memories failed: {type(exc).__name__}: {exc}"
@@ -276,13 +337,23 @@ class HindsightService:
 
     async def delete_bank(self, *, bank_id: str) -> dict[str, Any]:
         t0 = time.perf_counter()
+
         try:
             client = self._get_client()
+
             await client.adelete_bank(bank_id=bank_id)
+
             latency_ms = int((time.perf_counter() - t0) * 1000)
-            return {"deleted": True, "bank_id": bank_id, "latency_ms": latency_ms}
+
+            return {
+                "deleted": True,
+                "bank_id": bank_id,
+                "latency_ms": latency_ms,
+            }
+
         except HindsightUnavailableError:
             raise
+
         except Exception as exc:
             raise HindsightUnavailableError(
                 f"Hindsight delete_bank failed: {type(exc).__name__}: {exc}"

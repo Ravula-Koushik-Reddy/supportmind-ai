@@ -39,13 +39,20 @@ async def chat_on_ticket(
             retain_turn=payload.retain_turn,
         )
         return ChatResponse(**result)
+
     except LookupError as exc:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        ) from exc
+
     except HindsightUnavailableError as exc:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail=f"Memory service unavailable: {exc}",
         ) from exc
+
+
 
 
 @router.post("/api/tickets/{ticket_id}/resolve", response_model=ResolveTicketResponse)
@@ -54,42 +61,75 @@ async def resolve_ticket(
     payload: ResolveTicketRequest,
     conn: sqlite3.Connection = Depends(db_dependency),
 ) -> ResolveTicketResponse:
-    ticket_row = conn.execute("SELECT * FROM tickets WHERE id = ?", (ticket_id,)).fetchone()
+
+    # Validate that ticket status matches the recorded outcome.
+    valid_statuses = {
+        "worked": "resolved",
+        "failed": "open",
+        "escalated": "escalated",
+    }
+
+    expected_status = valid_statuses[payload.outcome]
+
+    if payload.status != expected_status:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=f"Outcome '{payload.outcome}' requires status '{expected_status}'.",
+        )
+
+    ticket_row = conn.execute(
+        "SELECT * FROM tickets WHERE id = ?", (ticket_id,)
+    ).fetchone()
+
     if not ticket_row:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Ticket {ticket_id} not found.",
         )
+
     cust_row = conn.execute(
-        "SELECT * FROM customers WHERE id = ?", (ticket_row["customer_id"],)
+        "SELECT * FROM customers WHERE id = ?",
+        (ticket_row["customer_id"],),
     ).fetchone()
+
     bank_id = cust_row["hindsight_bank_id"]
 
     now = utc_now_iso()
+
     conn.execute(
         "UPDATE tickets SET status = ?, updated_at = ? WHERE id = ?",
         (payload.status, now, ticket_id),
     )
 
-    clean_summary, was_redacted, _ = redact_sensitive_text(payload.summary.strip())
+    clean_summary, was_redacted, _ = redact_sensitive_text(
+        payload.summary.strip()
+    )
+
     note = (
         f"[Ticket #{ticket_id} | Interaction #{ticket_row['interaction_number']} | "
         f"Outcome: {payload.outcome.upper()}]\n{clean_summary}"
     )
 
     hs = HindsightService()
+
     try:
         res = await hs.retain(
             bank_id=bank_id,
             content=note,
             context=f"ticket #{ticket_id} resolution ({payload.outcome})",
-            tags=["support", "resolution", f"outcome:{payload.outcome}", f"ticket:{ticket_id}"],
+            tags=[
+                "support",
+                "resolution",
+                f"outcome:{payload.outcome}",
+                f"ticket:{ticket_id}",
+            ],
             metadata={
                 "ticket_id": str(ticket_id),
                 "outcome": payload.outcome,
                 "status": payload.status,
             },
         )
+
         event = log_memory_activity(
             conn,
             customer_id=cust_row["id"],
@@ -101,6 +141,7 @@ async def resolve_ticket(
             item_count=res["items_count"],
             payload_preview=note,
         )
+
         return ResolveTicketResponse(
             ticket_id=ticket_id,
             status=payload.status,
@@ -108,6 +149,7 @@ async def resolve_ticket(
             redacted=was_redacted,
             activity_event=event,
         )
+
     except HindsightUnavailableError as exc:
         log_memory_activity(
             conn,
@@ -120,10 +162,13 @@ async def resolve_ticket(
             payload_preview=clean_summary,
             error_message=str(exc),
         )
+
         conn.commit()
+
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail=f"Ticket updated locally, but Hindsight retain failed: {exc}",
         ) from exc
+
     finally:
         await hs.close()
