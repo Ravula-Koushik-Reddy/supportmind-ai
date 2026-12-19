@@ -122,6 +122,9 @@ async def run_chat_turn(
 
     # Scrub sensitive data before saving/retaining.
     redacted_user_msg, was_redacted, redacted_categories = redact_sensitive_text(user_message)
+    redacted_outcome_hint: str | None = None
+    if outcome_hint:
+        redacted_outcome_hint, _, _ = redact_sensitive_text(outcome_hint)
     now = utc_now_iso()
 
     # Load prior messages ONLY from this ticket (cross-ticket memory comes from Hindsight).
@@ -228,7 +231,7 @@ async def run_chat_turn(
                 note = _format_retain_note(
                     ticket=ticket,
                     redacted_customer_msg=redacted_user_msg,
-                    outcome_hint=outcome_hint,
+                    outcome_hint=redacted_outcome_hint,
                 )
                 try:
                     retain_res = await hs.retain(

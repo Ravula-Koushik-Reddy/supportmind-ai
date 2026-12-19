@@ -131,6 +131,31 @@ def test_memory_on_recalls_redacts_and_retains(tmp_path: Path) -> None:
     assert [e["operation"] for e in res["activity_events"]] == ["recall", "retain"]
 
 
+def test_outcome_hint_is_redacted_before_hindsight_retain(tmp_path: Path) -> None:
+    db_path = _setup_ticket(tmp_path)
+    hs = _FakeHindsight()
+    llm = _FakeLLM()
+    sensitive_outcome = "Fix worked after retry; password: OutcomeSecret123!"
+
+    with db_module.get_db_connection(db_path) as conn:
+        asyncio.run(
+            run_chat_turn(
+                conn,
+                ticket_id=1,
+                user_message="The checkout retry succeeded.",
+                memory_mode="on",
+                outcome_hint=sensitive_outcome,
+                hindsight_service=hs,
+                llm_service=llm,
+            )
+        )
+
+    retained_note = hs.retain_calls[0]["content"]
+    assert "OutcomeSecret123!" not in retained_note
+    assert "[REDACTED_SECRET]" in retained_note
+    assert "Fix worked after retry" in retained_note
+
+
 def test_memory_off_skips_hindsight(tmp_path: Path) -> None:
     db_path = _setup_ticket(tmp_path)
     hs = _FakeHindsight(memories=[{"id": "m1", "text": "Secret history", "type": "world"}])
